@@ -39,25 +39,49 @@ class TransportError(ConnectionError):
     """The peer stopped responding: MAX_RETRIES timeouts in a row, or nothing
     received for IDLE_TIMEOUT."""
 
-# added Connection class to track per-connection sender state,
-# window, outstanding segments, and retransmission timing
+# keeps track of the connection and the data being sent
 class Connection:
     def __init__(self, sock, peer, window):
+
+        # save the socket, address, and window size
         self.sock = sock
         self.peer = peer
         self.window = window
+
+        # track which packets have been sent and acknowledged
         self.base = 1
         self.snd_next = 1
+
+        # save packets that are still waiting for an acknowledgment
         self.outstanding = {}
+
+        # keep track of when the timer should run out
         self.timer_deadline = None
+
+        # track network delay to decide how long to wait
         self.srtt = None
         self.rttvar = None
         self.rto = etpt.INIT_RTO
+
+        # count how many times we have tried sending again
         self.retry_count = 0
+
+        # track the next packet we expect to receive
         self.rcv_next = 1
+
+        # count timeouts, resent packets, and total packets sent
         self.timeouts = 0
         self.retransmissions = 0
         self.segments_sent = 0
+
+        # keep track of received packets, acknowledgments, and errors
+        self.acks_sent = 0
+        self.rtt_samples = 0
+        self.segments_received = 0
+        self.duplicates = 0
+        self.out_of_order = 0
+        self.checksum_failures = 0
+        self.invalid = 0
 
 def set_window(w):
     """The sender's window, in segments (1..1024). Called before connect."""
@@ -85,107 +109,160 @@ def connect(host, port):
     # TODO
     raise NotImplementedError
 
+# sends data in smaller pieces and waits until all of it is received
 def send_all(conn, data):
     """Return once every byte of `data` has been acknowledged."""
+
+    # split the data into smaller pieces
     chunks = [data[i:i + etpt.MAX_PAYLOAD] for i in range(0, len(data), etpt.MAX_PAYLOAD)]
+
     for chunk in chunks:
+        # wait until there is room to send more data
         while conn.snd_next >= conn.base + conn.window:
             process_one_event(conn)
 
+        # make and send the next packet
         pkt = etpt.encode(etpt.ACK, conn.snd_next, conn.rcv_next, chunk)
         conn.sock.sendto(pkt, conn.peer)
         conn.segments_sent += 1
 
+        # save the packet in case we need to send it again
         conn.outstanding[conn.snd_next] = (chunk, time.monotonic(), False)
+
+        # start the timer if it is not already running
         if conn.timer_deadline is None:
             conn.timer_deadline = time.monotonic() + conn.rto
 
+        # move to the next sequence number
         conn.snd_next += 1
 
+    # wait until all sent packets have been acknowledged
     while conn.base < conn.snd_next:
         process_one_event(conn)
 
-# Processes cumulative ACKs, updates sender state, and adjusts RTT/RTO estimates.
+# handles acknowledgments and updates how long we wait before retrying
 def handle_ack(conn, ack_num):
+
+    # check if the acknowledgment covers any new packets
     if conn.base < ack_num <= conn.snd_next:
+
+        # find the last packet covered by this acknowledgment
         sample_candidate = conn.outstanding.get(ack_num - 1)
+
+        # only measure delay if the packet was never resent
         if sample_candidate is not None and sample_candidate[2] is False:
             rtt_sample = time.monotonic() - sample_candidate[1]
+            conn.rtt_samples += 1
+
+            # set the first delay estimate
             if conn.srtt is None:
                 conn.srtt = rtt_sample
                 conn.rttvar = rtt_sample / 2
             else:
+                # update the delay estimates using the newest measurement
                 conn.rttvar = 0.75 * conn.rttvar + 0.25 * abs(conn.srtt - rtt_sample)
                 conn.srtt = 0.875 * conn.srtt + 0.125 * rtt_sample
+
+            # adjust how long to wait before sending again
             conn.rto = max(etpt.MIN_RTO, min(etpt.MAX_RTO, conn.srtt + etpt.K * conn.rttvar))
+
+        # remove packets that have been acknowledged
         for seq in range(conn.base, ack_num):
             conn.outstanding.pop(seq, None)
+
+        # move the window forward and reset the retry count
         conn.base = ack_num
         conn.retry_count = 0
+
+        # restart the timer if packets are still waiting
         if conn.base < conn.snd_next:
             conn.timer_deadline = time.monotonic() + conn.rto
         else:
+            # stop the timer when everything is acknowledged
             conn.timer_deadline = None
 
-# Handles Go-Back-N retransmissions, retry limits, and RTO backoff.
+# checks for timeouts and resends packets that have not been acknowledged
 def handle_timeout(conn):
+
+    # return if the timer has not run out yet
     if conn.timer_deadline is None or time.monotonic() < conn.timer_deadline:
         return
+
+    # count the timeout
     conn.timeouts += 1
+
+    # stop trying if we have reached the retry limit
     if conn.retry_count >= etpt.MAX_RETRIES:
         raise TransportError("Maximum retransmission retries reached")
 
+    # resend all packets that are still waiting for an acknowledgment
     for seq in range(conn.base, conn.snd_next):
         chunk, timestamp, _ = conn.outstanding[seq]
         pkt = etpt.encode(etpt.ACK, seq, conn.rcv_next, chunk)
         conn.sock.sendto(pkt, conn.peer)
+
+        # update the counters for resent packets
         conn.retransmissions += 1
         conn.segments_sent += 1
+
+        # mark the packet as resent but keep its original send time
         conn.outstanding[seq] = (chunk, timestamp, True)
 
+    # count this retry
     conn.retry_count += 1
+
+    # double the wait time so we do not keep retrying too quickly
     conn.rto = min(2 * conn.rto, etpt.MAX_RTO)
+
+    # restart the timer using the new wait time
     conn.timer_deadline = time.monotonic() + conn.rto
 
+# checks for timeouts and processes incoming packets
 def process_one_event(conn):
+
+    # check if any packets need to be resent
     handle_timeout(conn)
+
+    # figure out how long to wait for a packet
     if conn.timer_deadline is None:
         remaining = None
     else:
         remaining = max(0.0, conn.timer_deadline - time.monotonic())
+
+    # return if there is no time left to wait
     if remaining == 0.0:
         return
+
+    # set how long the socket should wait for incoming data
     conn.sock.settimeout(remaining)
+
+    # try to receive a packet
     try:
         data, address = conn.sock.recvfrom(65536)
     except socket.timeout:
+        # return if no packet arrives before the timeout
         return
+
+    # ignore packets from the wrong address
     if address != conn.peer:
         return
+
+    # try to read the packet information
     try:
         flags, seq, ack, payload = etpt.decode(data)
-    except etpt.Invalid:
+    except etpt.Invalid as exc:
+        # count packets that fail the checksum check
+        if exc.reason == "checksum":
+            conn.checksum_failures += 1
+        # count packets with invalid headers or missing data
+        else:
+            conn.invalid += 1
+        # ignore packets that are damaged or invalid
         return
+
+    # process the acknowledgment if the packet has one
     if flags & etpt.ACK:
         handle_ack(conn, ack)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 def recv_exact(conn, n):
     """Return exactly n bytes. Raise ConnectionClosed(clean=...) if the peer's
@@ -205,5 +282,17 @@ def stats(conn):
     segments_sent, retransmissions, timeouts, acks_sent, rtt_samples,
     segments_received, duplicates, out_of_order, checksum_failures, invalid,
     srtt_ms, rto_ms."""
-    # TODO
-    raise NotImplementedError
+    return {
+        "segments_sent": conn.segments_sent,
+        "retransmissions": conn.retransmissions,
+        "timeouts": conn.timeouts,
+        "acks_sent": conn.acks_sent,
+        "rtt_samples": conn.rtt_samples,
+        "segments_received": conn.segments_received,
+        "duplicates": conn.duplicates,
+        "out_of_order": conn.out_of_order,
+        "checksum_failures": conn.checksum_failures,
+        "invalid": conn.invalid,
+        "srtt_ms": None if conn.srtt is None else conn.srtt * 1000,
+        "rto_ms": conn.rto * 1000,
+    }
