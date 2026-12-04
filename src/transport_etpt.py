@@ -83,6 +83,12 @@ class Connection:
         self.checksum_failures = 0
         self.invalid = 0
 
+        #used in recv_exact
+        self.buffer = bytearray()
+        self.peer_fin = False
+        self.last_rx = time.monotonic()
+
+
 def set_window(w):
     """The sender's window, in segments (1..1024). Called before connect."""
     global _WINDOW
@@ -93,21 +99,78 @@ def set_window(w):
 
 def listen(addr, port):
     """Bind a UDP socket on addr:port; return a listener."""
-    # TODO
-    raise NotImplementedError
+    class Listener:
+        def __init__(self, sock, checksum_failures, invalid):
+            self.sock = sock
+            self.checksum_failures = checksum_failures
+            self.invalid = invalid
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((addr, port))
+    checksum_failures = 0
+    invalid = 0
+    return Listener(sock, checksum_failures, invalid)
 
 
 def accept(listener):
     """Wait for a SYN, acknowledge it, and return (conn, peer_address)."""
-    # TODO
-    raise NotImplementedError
+
+    while True:
+
+        try:
+            data, address = listener.sock.recvfrom(65536)
+        except ConnectionResetError:
+            continue
+        try:
+            flags, seq, ack, payload = etpt.decode(data)
+        except etpt.Invalid as e:
+            if e.reason == "checksum":
+                listener.checksum_failures += 1
+                continue
+            if e.reason == "short" or e.reason == "header":
+                listener.invalid += 1
+                continue
+
+        if flags & etpt.SYN:
+             conn = Connection(listener.sock, address, _WINDOW)
+             conn.checksum_failures = listener.checksum_failures
+             conn.invalid = listener.invalid
+             conn.segments_received += 1
+             #acknowledge the SYN
+             pkt = etpt.encode(etpt.ACK, conn.snd_next, conn.rcv_next, b"")
+             conn.sock.sendto(pkt, address)
+             conn.acks_sent += 1
+             return (conn, address)
 
 
 def connect(host, port):
     """Send a SYN until it is acknowledged; return conn. Raise TransportError if
     the peer never answers."""
-    # TODO
-    raise NotImplementedError
+
+    ip = socket.gethostbyname(host)
+    peer = (ip, port)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    conn = Connection(sock, peer, _WINDOW)
+    conn.base = 0
+    conn.snd_next = 0
+    pkt = etpt.encode(etpt.SYN, conn.snd_next, 0, b"")
+    conn.sock.sendto(pkt, conn.peer)
+    conn.segments_sent += 1
+    timestamp = time.monotonic()
+    conn.outstanding[conn.snd_next] = (b"", timestamp, False, etpt.SYN)
+    conn.timer_deadline = timestamp + conn.rto
+    
+    conn.snd_next += 1
+
+    try:
+        while conn.base < conn.snd_next:
+            process_one_event(conn)
+
+    except TransportError:
+        conn.sock.close()
+        raise
+
+    return conn
 
 # sends data in smaller pieces and waits until all of it is received
 def send_all(conn, data):
@@ -127,7 +190,7 @@ def send_all(conn, data):
         conn.segments_sent += 1
 
         # save the packet in case we need to send it again
-        conn.outstanding[conn.snd_next] = (chunk, time.monotonic(), False)
+        conn.outstanding[conn.snd_next] = (chunk, time.monotonic(), False, etpt.ACK)
 
         # start the timer if it is not already running
         if conn.timer_deadline is None:
@@ -197,8 +260,14 @@ def handle_timeout(conn):
 
     # resend all packets that are still waiting for an acknowledgment
     for seq in range(conn.base, conn.snd_next):
-        chunk, timestamp, _ = conn.outstanding[seq]
-        pkt = etpt.encode(etpt.ACK, seq, conn.rcv_next, chunk)
+        chunk, timestamp, _, flags = conn.outstanding[seq]
+
+        if flags & etpt.ACK:
+            pkt = etpt.encode(flags, seq, conn.rcv_next, chunk)
+        else:
+            pkt = etpt.encode(flags, seq, 0, chunk)
+
+
         conn.sock.sendto(pkt, conn.peer)
 
         # update the counters for resent packets
@@ -206,7 +275,7 @@ def handle_timeout(conn):
         conn.segments_sent += 1
 
         # mark the packet as resent but keep its original send time
-        conn.outstanding[seq] = (chunk, timestamp, True)
+        conn.outstanding[seq] = (chunk, timestamp, True, flags)
 
     # count this retry
     conn.retry_count += 1
@@ -218,16 +287,18 @@ def handle_timeout(conn):
     conn.timer_deadline = time.monotonic() + conn.rto
 
 # checks for timeouts and processes incoming packets
-def process_one_event(conn):
+def process_one_event(conn, deadline=None):
 
     # check if any packets need to be resent
     handle_timeout(conn)
 
     # figure out how long to wait for a packet
-    if conn.timer_deadline is None:
+    if conn.timer_deadline is None and deadline is None:
         remaining = None
     else:
-        remaining = max(0.0, conn.timer_deadline - time.monotonic())
+        deadlines = [x for x in (conn.timer_deadline, deadline) if x is not None]
+        minimum = min(deadlines)
+        remaining = max(0.0, minimum - time.monotonic())
 
     # return if there is no time left to wait
     if remaining == 0.0:
@@ -239,12 +310,8 @@ def process_one_event(conn):
     # try to receive a packet
     try:
         data, address = conn.sock.recvfrom(65536)
-    except socket.timeout:
+    except (socket.timeout, ConnectionResetError):
         # return if no packet arrives before the timeout
-        return
-
-    # ignore packets from the wrong address
-    if address != conn.peer:
         return
 
     # try to read the packet information
@@ -260,21 +327,108 @@ def process_one_event(conn):
         # ignore packets that are damaged or invalid
         return
 
+        # ignore packets from the wrong address
+    if address != conn.peer:
+        return
+    conn.last_rx = time.monotonic()
+
     # process the acknowledgment if the packet has one
     if flags & etpt.ACK:
         handle_ack(conn, ack)
 
+    #recieve handler
+    if (flags & etpt.SYN) or (flags & etpt.FIN) or (len(payload) > 0):
+        conn.segments_received += 1
+
+        if seq == conn.rcv_next:
+            conn.rcv_next += 1
+            conn.buffer += payload
+            if flags & etpt.FIN:
+                conn.peer_fin = True
+
+        #count duplicates
+        elif seq < conn.rcv_next:
+            conn.duplicates += 1
+
+        #discard out of order segment
+        elif seq > conn.rcv_next:
+            conn.out_of_order += 1
+
+        pkt = etpt.encode(etpt.ACK, conn.snd_next, conn.rcv_next, b"")
+        conn.sock.sendto(pkt, conn.peer)
+        conn.acks_sent += 1
+
 def recv_exact(conn, n):
     """Return exactly n bytes. Raise ConnectionClosed(clean=...) if the peer's
     FIN arrives first."""
-    # TODO
-    raise NotImplementedError
+
+    while True:
+        #check 1: enough data
+        if len(conn.buffer) >= n:
+            result = bytes(conn.buffer[:n])
+            del conn.buffer[:n]
+            return result
+
+        #check 2: Fin
+        if conn.peer_fin == True:
+            #connection closed when over
+            if len(conn.buffer) == 0:
+                raise ConnectionClosed(clean=True)
+            #connection closed while still reading
+            else:
+                raise ConnectionClosed(clean=False)
+
+        
+        #check 3: timeout
+        deadline = conn.last_rx + etpt.IDLE_TIMEOUT
+        if time.monotonic() >= (deadline):
+            raise TransportError("timed out")
+
+        process_one_event(conn, deadline)
+    
+
+
 
 
 def close(conn):
     """Send FIN until it is acknowledged, wait for the peer's FIN, linger, release."""
-    # TODO
-    raise NotImplementedError
+    try:
+        while conn.snd_next >= conn.base + conn.window:
+            process_one_event(conn)
+        
+        # make and send the next packet
+        pkt = etpt.encode(etpt.FIN | etpt.ACK, conn.snd_next, conn.rcv_next, b"")
+        conn.sock.sendto(pkt, conn.peer)
+        conn.segments_sent += 1
+
+        # save the packet in case we need to send it again
+        conn.outstanding[conn.snd_next] = (b"", time.monotonic(), False, etpt.FIN | etpt.ACK)
+
+        # start the timer if it is not already running
+        if conn.timer_deadline is None:
+            conn.timer_deadline = time.monotonic() + conn.rto
+
+        # move to the next sequence number
+        conn.snd_next += 1
+
+        # wait until all sent packets have been acknowledged
+        while conn.base < conn.snd_next:
+            process_one_event(conn)
+        
+        fin_deadline = time.monotonic() + etpt.PEER_FIN_WAIT
+        while conn.peer_fin == False and time.monotonic() < fin_deadline:
+            process_one_event(conn, fin_deadline)
+
+        linger_deadline = time.monotonic() + etpt.LINGER
+        while time.monotonic() < linger_deadline:
+            process_one_event(conn, linger_deadline)
+    except (TransportError, OSError):
+            pass
+
+    finally:
+        conn.sock.close()
+            
+
 
 
 def stats(conn):
@@ -293,6 +447,6 @@ def stats(conn):
         "out_of_order": conn.out_of_order,
         "checksum_failures": conn.checksum_failures,
         "invalid": conn.invalid,
-        "srtt_ms": None if conn.srtt is None else conn.srtt * 1000,
+        "srtt_ms": 0 if conn.srtt is None else conn.srtt * 1000,
         "rto_ms": conn.rto * 1000,
     }
