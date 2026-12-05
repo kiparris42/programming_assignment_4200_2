@@ -27,8 +27,8 @@ All tests seem to work except S06 and S11. Someone seems to go wrong with SRTT, 
 
 ## Who did what
 
-Kaeyln Parris: Connection, set_window(), send_all(), handle_ack(), handle_timeout(), most of process_one_event(), and stats()
-Peyton Seagraves: etpt.py, listen(), accept(), connect(), receive_handler of process_one_event(), recv_exact(), and close()
+Kaeyln Parris: Connection, set_window(), send_all(), handle_ack(), handle_timeout(), most of process_one_event(), stats() and analysis
+Peyton Seagraves: etpt.py, listen(), accept(), connect(), receive_handler of process_one_event(), recv_exact(), and close(), DESIGN.md and README.md
 
 ## Files
 
