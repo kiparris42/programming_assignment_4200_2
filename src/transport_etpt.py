@@ -363,13 +363,13 @@ def recv_exact(conn, n):
     FIN arrives first."""
 
     while True:
-        #check 1: enough data
+        #check 1: buffer
         if len(conn.buffer) >= n:
             result = bytes(conn.buffer[:n])
             del conn.buffer[:n]
             return result
 
-        #check 2: Fin
+        #check 2: FIN
         if conn.peer_fin == True:
             #connection closed when over
             if len(conn.buffer) == 0:

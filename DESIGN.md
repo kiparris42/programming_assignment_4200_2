@@ -5,44 +5,32 @@ should be true of the code you submit. Delete these italic prompts when you writ
 
 ## 1. Architecture
 
-_Which file holds the segment codec, which holds the transport, and what calls
-what. Where is the one loop that waits for a datagram or a timer? Which state
-does a connection keep for sending, and which for receiving?_
+Etpt.py holds the segment codec and transport_etpt.py holds the transport. Transport_etpy.py calls the socket and etpt.py file. The sending connection states are base, snd_next, outstanding, timer_deadline, srtt, rttvar, rto, and retry_count. The receiver states are rcv_next, buffer, peer_fin, and last_rx.
 
 ## 2. Segments and the checksum
 
-_How you build and check a segment. Where the checks of Specification §6.1
-happen, and in what order. How you tested your checksum before you trusted it._
+You build a segment by packing a header with a checksum of 0, calculating the checksum with the header and payload, and then re-packing with the header, checksum, and payload. The checks in 6.1  (short, checksum_failure, and invalid, in that order) happen in decode(). We tested the checksum by making it calculate 4c3b when given the example in EPT-T Specification. 
 
 ## 3. The sender: window, timer, Go-Back-N
 
-_How the window opens and slides. When the timer starts, restarts and stops.
-What exactly happens on a timeout. What happens to an ACK that is old, repeated
-or corrupted._
+A segment is only sent while snd_next < base + window, and an ACK slides base forward. The timer starts when a segment is sent, restarts when an ACK slides base forward, and stops when nothing is outstanding. Old ACKs fail the conn.base < ack_num <= conn.snd_next check and are ignored. Corrupted ACKs fails checks in decode(), but they are counted and dropped instead of being fully ignored. 
 
 ## 4. The retransmission timeout
 
-_How you compute SRTT, RTTVAR and RTO. Which segments give RTT samples and which
-do not (Karn), and how you know. How the RTO behaves after a timeout._
+SRTT starts out at the RTT sample, and after every sample, 7/8 of the data comes from the previous estimate and 1/8 comes from the newest measurement. RTTVAR starts out as RTT/2, and after every sample, it becomes the sum of 3/4 of the old RTTVAR value and 1/4 is SRTT - the newest RTT sample. RTO is calculated with RTO = SRTT + K * RTTVAR, but it has a set minimum and maximum. Only original segments and not retransmitted give RTT samples. The outstanding connection state stores whenever a segment has been retranmitted. RTO will double after each timeout until it gets to max time of 60 seconds.
 
 ## 5. The receiver
 
-_In-order delivery, cumulative ACKs, and what you do with duplicates and
-out-of-order segments (discard or buffer — say which, and why)._
+In order, we deliver the payload, advance rcv_next, and set peer_fin = true on a FIN segment. Duplicates and out-of-order segements are discarded, as it is most simple implementation. These still send an ACK afterwards though to avoid retransmitting forever.
 
 ## 6. Opening and closing
 
-_SYN and its ACK; FIN in each direction; the linger. What goes wrong if a SYN,
-a FIN or the last ACK is lost, and how your code copes. Name one weakness of
-starting every connection at segment 0, and who could exploit it._
+If SYN is lost, the timer retransmits it. If FIN is lost, it gets retransmitted using stored flags. If the last ACK is lost after, the peer retransmits the FIN, and the linger lets the connection re-ACK it. Because connections start at segment 0, anyone who knows the peer address and port can inject segments.
 
 ## 7. Toward the project
 
-_In the project your PA1 ETP/1 client and server run over this transport. What
-already works in both directions, and what you would still have to change? Name
-one thing your PA1 code assumed about TCP that ETP-T does differently._
+Each direction has its own numbering, and process_one_event handles ACKs and incoming data together, so a side can send while receiving. However, the specification only allows for one connection, and it has no congestion or flow control. PA1 assumes multiple connections with a socket per connection.
 
 ## 8. Testing
 
-_What did you test beyond `make check`? How? Name one bug your testing found,
-how you found it, and the fix._
+We tested the checksum before make check by making sure its output was 4c3b. The first bug found was that the padding didn't work because it wasn't in bytes, which was an easy fix by using b"\x00" instead of "\x00". Other bugfixing was done through asking Claude AI, which found a lot of formatting mistakes like indentations and try excepts.

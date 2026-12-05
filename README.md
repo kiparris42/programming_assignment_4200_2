@@ -1,7 +1,8 @@
 # PA2 — ETP-T: a Reliable Transport over UDP
 
-**Team:** _each member's full name, GitHub username and course (CSC 4200 or 5200), one per line; a student working alone lists one_
-**Language:** _C or Python_
+**Team:**  Kaylen Parris, kiparris42, CSC 4200
+           Peyton Seagraves, Peyton-Seagraves, CSC 4200
+**Language:** Python
 **Our profile:** _one-way delay ___ ms, bottleneck ___ kbit/s — the repository owner's (from `etpt_relay.py --show-profile OWNER`)_
 **Submitted commit:** _the SHA you paste into Canvas_
 
@@ -20,22 +21,24 @@ Python or gcc version you used, how to run your own tests._
 
 ## What works and what does not
 
-_Be specific and honest. Paste the `Execution: N / 30 points` and `Build and
-repository: N / 10` lines from `make check`. List any test that fails and what
-you believe the cause is. Known limitations go here, not in a footnote. An
-honest "S10 fails because ..." earns more than silence._
+All tests seem to work except S06 and S11. Someone seems to go wrong with SRTT, RTTVAR, and RTO estimations as the RTO didn't seem to double and RTO was at 363 ms instead of the expected 100 ms.
+
+
 
 ## Who did what
 
-_One short paragraph or table per member: what each of you designed, wrote, tested
-and measured. Commit under your own name, so the history agrees with this. Every
-member must still be able to explain every part._
+Kaeyln Parris: Connection, set_window(), send_all(), handle_ack(), handle_timeout(), most of process_one_event(), and stats()
+Peyton Seagraves: etpt.py, listen(), accept(), connect(), receive_handler of process_one_event(), recv_exact(), and close()
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `src/...` | |
+| `src/etpt.recv.py" | unchanged file for recv functions
+| `src/etpt.send.py" | unchanged file for sending functions
+| `src/etpt.py" | Checksum, encoding, and decoding for segments
+| `src/transport_etpt.py" | The EPT-T protocol that replace TCP from PA1
+| `src/transport.py" | unchanged file for importing transport protocol
 | `DESIGN.md` | design document |
 | `AI_USE.md` | AI-use disclosure and log |
 | `evidence/pa2-capture.pcap` | loopback capture of one transfer through the relay |
@@ -56,4 +59,5 @@ disclosed in full in `AI_USE.md`. The capture and measurements in `evidence/` co
 from our own programs, run by us. _Every member signs on a line of their own;
 add a line for each member._
 
-**Signed:** _full name_  **Date:** _date_
+**Signed:** Kaeyln Parris  **Date:** 12/4/2026
+**Signed:** Peyton Seagraves  **Date:** 12/4/2026
